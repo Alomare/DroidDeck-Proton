@@ -1,0 +1,104 @@
+Subject: [PATCH] ntdll: Carry PF/AF across ARM64EC exceptions and report non-image views to FEX.
+
+Blizzard's protected loader (Overwatch_loader.dll) relies on two things
+FEX already handles once ntdll cooperates:
+
+- PF and AF have no AArch64 equivalent, so they are lost when an x86
+  exception round-trips through the ARM64EC CONTEXT. Carry them in the
+  RES0 cpsr bits 26/27 and export __wine_arm64ec_extended_eflags so FEX
+  (patch 0007) knows ntdll does it. Without this the loader's exception
+  handlers see different flags than on Windows and take its fail path.
+- The loader double-maps one pagefile-backed section, executable at one
+  address and writable at another. ntdll only reported image views, so
+  FEX ran code from the executable view without knowing about it. Report
+  non-image views when FEX exports a nonzero BTCpu64NotifyNonImageViews.
+
+Based on Dmage22's ntdll changes for FEX, as packaged in mrdidit/bnet-arm.
+---
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index e08174d..302bdb0 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1755,6 +1755,7 @@
+ @ extern -private __wine_syscall_dispatcher
+ @ extern -private __wine_unix_call_dispatcher
+ @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
++@ extern -private -arch=arm64ec __wine_arm64ec_extended_eflags
+ @ extern -private __wine_unixlib_handle
+ @ stdcall __wine_get_unix_env(ptr ptr long)
+ @ stdcall __wine_set_unix_env(ptr ptr)
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 60f16c9..b60f7f5 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -56,6 +56,7 @@ static void     (WINAPI *pBTCpu64NotifyReadFile)(HANDLE,void*,SIZE_T,BOOL,NTSTAT
+ static void     (WINAPI *pBeginSimulation)(void);
+ static void     (WINAPI *pFlushInstructionCacheHeavy)(const void*,SIZE_T);
+ static NTSTATUS (WINAPI *pNotifyMapViewOfSection)(void*,void*,void*,SIZE_T,ULONG,ULONG);
++static ULONG    *pBTCpu64NotifyNonImageViews;
+ static void     (WINAPI *pNotifyMemoryAlloc)(void*,SIZE_T,ULONG,ULONG,BOOL,NTSTATUS);
+ static void     (WINAPI *pNotifyMemoryFree)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
+ static void     (WINAPI *pNotifyMemoryProtect)(void*,SIZE_T,ULONG,BOOL,NTSTATUS);
+@@ -227,6 +228,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     GET_PTR( ThreadTerm );
+     GET_PTR( UpdateProcessorInformation );
+ #undef GET_PTR
++    pBTCpu64NotifyNonImageViews = RtlFindExportedRoutineByName( module, "BTCpu64NotifyNonImageViews" );
+ 
+     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
+     info->NativeMachineType = IMAGE_FILE_MACHINE_ARM64;
+@@ -760,8 +762,18 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size,
+     NTSTATUS status;
+ 
+     if (!pNotifyMapViewOfSection) return;
+-    if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
+-    if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL )) return;
++
++    /* Image sections are only reported for loads performed by the loader. Views of non-image
++     * sections are reported when the emulator says it can track them (protectors that double-map
++     * one pagefile-backed section, executable at one address and writable at another, depend on
++     * that); an emulator without the flag expects a PE header and must not be told about them. */
++    status = NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL );
++    if (status == STATUS_SECTION_NOT_IMAGE)
++    {
++        if (!pBTCpu64NotifyNonImageViews || !*pBTCpu64NotifyNonImageViews) return;
++    }
++    else if (status) return;
++    else if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
+     status = pNotifyMapViewOfSection( NULL, addr, NULL, size, alloc, protect );
+     if (NT_SUCCESS(status)) return;
+     NtUnmapViewOfSection( GetCurrentProcess(), addr );
+@@ -1949,6 +1961,9 @@ NTSTATUS __attribute__((naked)) __wine_unix_call_arm64ec( unixlib_handle_t handl
+ 
+ NTSTATUS (WINAPI *__wine_unix_call_dispatcher_arm64ec)( unixlib_handle_t, unsigned int, void * ) = __wine_unix_call_arm64ec;
+ 
++/* Tells the emulator that EFlags PF/AF survive context conversion in cpsr bits 26/27 (see eflags_to_cpsr) */
++ULONG __wine_arm64ec_extended_eflags = 1;
++
+ static void __attribute__((naked)) arm64x_check_call_early(void)
+ {
+     asm( "mov x11, x9\n\t"
+diff --git a/dlls/ntdll/unwind.h b/dlls/ntdll/unwind.h
+index 1341f4b..34f926e 100644
+--- a/dlls/ntdll/unwind.h
++++ b/dlls/ntdll/unwind.h
+@@ -63,6 +63,10 @@ static inline UINT eflags_to_cpsr( UINT eflags )
+     if (eflags & 0x0080) ret |= 0x80000000;  /* negative */
+     if (eflags & 0x0100) ret |= 0x00200000;  /* trap */
+     if (eflags & 0x0800) ret |= 0x10000000;  /* overflow */
++    /* parity and aux carry have no AArch64 equivalent; carry them in RES0 bits 26/27 so the
++     * emulator gets them back on continue (only NZCV ever reaches the hardware) */
++    if (eflags & 0x0004) ret |= 0x04000000;  /* parity */
++    if (eflags & 0x0010) ret |= 0x08000000;  /* aux carry */
+     return ret;
+ }
+ 
+@@ -75,6 +79,8 @@ static inline UINT cpsr_to_eflags( UINT cpsr )
+     if (cpsr & 0x20000000) ret |= 0x0001;  /* carry */
+     if (cpsr & 0x40000000) ret |= 0x0040;  /* zero */
+     if (cpsr & 0x80000000) ret |= 0x0080;  /* negative */
++    if (cpsr & 0x04000000) ret |= 0x0004;  /* parity */
++    if (cpsr & 0x08000000) ret |= 0x0010;  /* aux carry */
+     return ret;
+ }
+ 
