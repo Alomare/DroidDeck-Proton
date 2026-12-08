@@ -1,5 +1,5 @@
---- a/dlls/winedmo/libavcodec/pcm_byte_order_reverse_bsf.c	2026-12-07 22:38:41.488758862 -0300
-+++ b/dlls/winedmo/libavcodec/pcm_byte_order_reverse_bsf.c	2026-12-07 22:38:41.500758862 -0300
+--- a/dlls/winedmo/libavcodec/pcm_byte_order_reverse_bsf.c
++++ b/dlls/winedmo/libavcodec/pcm_byte_order_reverse_bsf.c
 @@ -26,23 +26,29 @@
  
  #ifdef HAVE_FFMPEG
@@ -18,8 +18,7 @@
 +#ifndef WINE_FF_BSF_CTX_DEFINED
 +#define WINE_FF_BSF_CTX_DEFINED
 +typedef struct WineFFBSFContext
- {
--    AVBSFInternal *bsfi = ctx->internal;
++{
 +    AVBSFContext pub;        /* must be first: av_bsf_alloc() allocates FFBSFContext */
 +    AVPacket    *buffer_pkt;
 +    int          eof;
@@ -29,7 +28,8 @@
 +/* Reimplementation of FFmpeg's internal ff_bsf_get_packet() using our
 + * compatible WineFFBSFContext layout. */
 +static int wine_bsf_get_packet( AVBSFContext *ctx, AVPacket **pkt )
-+{
+ {
+-    AVBSFInternal *bsfi = ctx->internal;
 +    WineFFBSFContext *bsfi = (WineFFBSFContext *)ctx;
      AVPacket *tmp_pkt;
  
@@ -109,7 +109,7 @@
      return ret;
  }
  
-@@ -147,11 +153,17 @@
+@@ -147,11 +153,30 @@
      AV_CODEC_ID_NONE,
  };
  
@@ -118,7 +118,17 @@
 -    .filter         = byte_order_reverse_filter,
 -    .init           = init,
 -    .codec_ids      = codec_ids,
-+const WineFFBitStreamFilter ff_pcm_byte_order_reverse_bsf = {
++typedef struct WineFFBitStreamFilter
++{
++    AVBitStreamFilter p;
++    int  priv_data_size;
++    int  (*init)(AVBSFContext *ctx);
++    int  (*filter)(AVBSFContext *ctx, AVPacket *pkt);
++    void (*close)(AVBSFContext *ctx);
++    void (*flush)(AVBSFContext *ctx);
++} WineFFBitStreamFilter;
++
++const WineFFBitStreamFilter wine_pcm_byte_order_reverse_bsf = {
 +    { /* p — public AVBitStreamFilter */
 +        "pcm_byte_order_reverse",
 +        codec_ids,
@@ -131,4 +141,7 @@
 +    NULL,                      /* flush */
  };
  
++extern const AVBitStreamFilter ff_pcm_byte_order_reverse_bsf
++    __attribute__((alias("wine_pcm_byte_order_reverse_bsf")));
++
  #endif /* HAVE_FFMPEG */
