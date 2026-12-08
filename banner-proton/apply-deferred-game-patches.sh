@@ -8,6 +8,7 @@ apply() {
   patch -Np1 --forward < "$p"
 }
 apply "$root/patches/wine-hotfixes/pending/ntdll-arm64ec-extended-eflags-and-non-image-views.patch"
+apply "$root/patches/wine-hotfixes/pending/TEST-valve-winedmo-newer-ffmpeg.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   cd "$root/FEX"
   for p in "$root"/patches/fex/*.patch; do
