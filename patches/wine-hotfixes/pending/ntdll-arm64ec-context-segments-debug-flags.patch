@@ -1,0 +1,41 @@
+Subject: [PATCH] ntdll: Report segment and debug registers in ARM64EC x64 contexts.
+
+NtGetContextThread on ARM64EC fills the x64 segment selectors and leaves the
+debug registers at zero, but drops CONTEXT_SEGMENTS and
+CONTEXT_DEBUG_REGISTERS from the returned ContextFlags, so a caller that
+asked for them sees they were not provided. x64 Windows returns them, so keep
+the requested bits. RtlCaptureContext on x64 Windows also reports
+CONTEXT_SEGMENTS with the selectors filled; do the same.
+
+Overwatch's protected loader reads every thread's context with
+CONTEXT_DEBUG_REGISTERS right before it ends in its crash routine.
+---
+ dlls/ntdll/signal_arm64ec.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -750,6 +750,8 @@
+     status = syscall_NtGetContextThread( handle, &arm_ctx );
+     if (!status) context_arm_to_x64( (ARM64EC_NT_CONTEXT *)context, &arm_ctx,
+-                                     ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) | (context->ContextFlags & CONTEXT_AMD64_XSTATE));
++                                     ctx_flags_arm_to_x64( arm_ctx.ContextFlags ) |
++                                     (context->ContextFlags & (CONTEXT_AMD64_XSTATE | CONTEXT_AMD64_SEGMENTS |
++                                                               CONTEXT_AMD64_DEBUG_REGISTERS)));
+     return status;
+ }
+ 
+@@ -1500,6 +1502,12 @@
+ static void __attribute__((used)) capture_context( CONTEXT *context, UINT cpsr, UINT fpcr, UINT fpsr )
+ {
+-    context->ContextFlags = CONTEXT_AMD64_FULL;
++    context->ContextFlags = CONTEXT_AMD64_FULL | CONTEXT_AMD64_SEGMENTS;
++    context->SegCs = 0x33;
++    context->SegDs = 0x2b;
++    context->SegEs = 0x2b;
++    context->SegFs = 0x53;
++    context->SegGs = 0x2b;
++    context->SegSs = 0x2b;
+     context->EFlags = cpsr_to_eflags( cpsr );
+     context->MxCsr = fpcsr_to_mxcsr( fpcr, fpsr );
+     context->FltSave.ControlWord = 0x27f;
